@@ -1,0 +1,2120 @@
+---
+title: "Aquae relatio palmarum Martii"
+output: html_document
+date: "2025-09-09"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Introduction
+This document provides the code and output relevant to the analysis for the article "Seasonal and Diurnal Stem Water Content Dynamics reveal distinct hydraulic strategies in Amazonian Palms".
+
+## Including Code
+
+
+```{r packages, include = FALSE, warning=FALSE, message=FALSE}
+# Required Packages & Datasets
+
+library(ggplot2)
+library(dplyr)
+library(lubridate)
+library(viridis)
+library(scales)
+library(summarytools)
+library(patchwork)
+library(ggpubr) 
+library(zoo)
+library(mgcv)
+library(gratia)
+library(viridis)
+library(tidyr)
+
+amaz <- read.csv('data/aquae_relatio_palmarum_Martii-DATA.csv')
+met23 <- read.csv('data/aquae_relatio_palmarum_Martii-MET.csv')
+soil_wc <- read.csv("data/raw_data/control_hourly_soil_water_content_2000-01-01_2025-06-19.csv")
+
+```
+
+```{r met, include = FALSE, warning=FALSE, message=FALSE}
+# Meteorological Data Processing
+
+# Data Preparation
+met23$timestamp <- as.POSIXct(met23$time, format = "%d/%m/%Y %H:%M", tz = "UTC") 
+met23$date <- as.Date(met23$timestamp, tz = "UTC")
+
+# Filter out temperature outliers (99% and 1% quantile)
+met23 <- met23 %>%
+  filter(T.air42m <= quantile(T.air42m, 0.99, na.rm = TRUE) & 
+         T.air42m >= quantile(T.air42m, 0.01, na.rm = TRUE))
+
+# Filter for same time period as amaz data
+met23 <- met23 %>%
+  filter(timestamp >= as.POSIXct("2023-07-01 00:00:00") &
+         timestamp <= as.POSIXct("2023-12-12 02:00:00"))
+
+# Daily Aggregation
+daily_aggregated <- met23 %>%
+  group_by(date) %>%
+  summarise(
+    Daily_Rainfall = sum(precip, na.rm = TRUE),
+    daily_max_temp = max(T.air42m, na.rm = TRUE),
+    daily_max_vpd = quantile(vpd42m, 0.99, na.rm = TRUE),
+    timestamp = first(timestamp),  # Keep timestamp for plotting
+    .groups = 'drop'
+  ) %>%
+  filter(!is.na(Daily_Rainfall))
+
+quantile(daily_aggregated$daily_max_vpd)
+
+```
+
+```{r amaz process, include = FALSE, warning=FALSE, message=FALSE}
+# transform timestamp character to posixct
+amaz$timestamp <- as.POSIXct(amaz$timestamp, format = "%Y-%m-%dT%H:%M:%OSZ", tz = "UTC")
+# Add time components for analysis
+amaz$date <- as.Date(amaz$timestamp)
+amaz$hour <- hour(amaz$timestamp)
+amaz$month <- month(amaz$timestamp)
+amaz$week <- week(amaz$timestamp)
+
+# Calculate seasonal fluctuation (range) for each ID with standard deviations
+seasonal_fluctuations <- amaz %>%
+  group_by(ID, species, plant_type) %>%
+  summarise(
+    vwc_range = max(vwc, na.rm = TRUE) - min(vwc, na.rm = TRUE),
+    deficit_range = max(centered_water_content, na.rm = TRUE) - min(centered_water_content, na.rm = TRUE),
+    vwc_sd = sd(vwc, na.rm = TRUE),
+    deficit_sd = sd(centered_water_content, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  mutate(
+    # Reorder plant_type to show Palm first, then Dicot
+    plant_type = factor(plant_type, levels = c("Palm", "Dicot"))
+  )
+
+# Calculate daily amplitudes
+daily_amplitude_rwc <- amaz %>%
+  group_by(ID, date, species, plant_type) %>%
+  summarise(
+    daily_vwc_min = min(vwc, na.rm = TRUE),
+    daily_vwc_max = max(vwc, na.rm = TRUE),
+    daily_vwc_amplitude = max(vwc, na.rm = TRUE) - min(vwc, na.rm = TRUE),
+    daily_rwc_mean = mean(rwc, na.rm = TRUE),
+    daily_rwc_min = min(rwc, na.rm = TRUE),
+    daily_rwc_max = max(rwc, na.rm = TRUE),
+    daily_vwc_mean = mean(vwc, na.rm = TRUE),
+    daily_rwc_amplitude = max(rwc, na.rm = TRUE) - min(rwc, na.rm = TRUE),
+    n_obs = n(),
+    .groups = 'drop'
+  ) %>%
+  # Filter out days with insufficient data (less than 12 observations)
+  filter(n_obs >= 12)
+
+
+# Calculate diurnal amplitude statistics for each tree
+diurnal_amplitudes <- daily_amplitude_rwc %>%
+  group_by(ID, species, plant_type) %>%
+  summarise(
+    mean_diurnal_amplitude = mean(daily_vwc_amplitude, na.rm = TRUE),
+    sd_diurnal_amplitude = sd(daily_vwc_amplitude, na.rm = TRUE),
+    median_diurnal_amplitude = median(daily_vwc_amplitude, na.rm = TRUE),
+    q95_diurnal_amplitude = quantile(daily_vwc_amplitude, 0.95, na.rm = TRUE),
+    q99_diurnal_amplitude = quantile(daily_vwc_amplitude, 0.99, na.rm = TRUE),
+    max_diurnal_amplitude = max(daily_vwc_amplitude, na.rm = TRUE),
+    min_diurnal_amplitude = min(daily_vwc_amplitude, na.rm = TRUE),
+    n_days = n(),
+    .groups = 'drop'
+  ) %>%
+  mutate(
+    # Reorder plant_type to show Palm first, then Dicot
+    plant_type = factor(plant_type, levels = c("Palm", "Dicot"))
+  )
+```
+
+```{r plots, echo = FALSE, warning=FALSE, message=FALSE, fig.width=14, fig.height=8}
+
+# create timeseries plot for each ID
+p_vwc_timeseries <- ggplot(data = amaz, mapping = aes(x = timestamp, y = vwc, color = ID)) +
+  geom_line(linewidth = 0.8, alpha = 0.9) +
+  scale_color_manual(
+    values = c(
+      # Dicots - purple/blue palette (viridis/plasma inspired)
+      "Control_216" = "#404688FF",    # V. americana
+      "Control_249" = "#440154FF",    # P. tenuifolium
+      "Control_256" = "#7057a2ff",    # P. decorticans
+      "Control_315" = "#4462acff",    # P. decorticans
+      "Control_211" = "#265f7aff",    # L. octandra
+      
+      # Palms - green palette (viridis inspired)
+      "palm_1" = "#7AD151FF",         # A. vulgare
+      "palm_2" = "#22A884FF"          # O. distichus
+    )
+  ) +     
+  scale_x_datetime(date_labels = "%b", 
+                   date_breaks = "1 month",
+                   expand = c(0.01, 0)) +
+  scale_y_continuous(labels = number_format(accuracy = 0.01),
+                     expand = c(0.02, 0)) +
+  labs(x = "2023", 
+       y = "Volumetric Stem Water Content (m³/m³)",
+       title = "Seasonal Water Content Dynamics") +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    axis.title = element_text(size = 11, face = "bold"),
+    axis.text = element_text(size = 10),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "none",
+    panel.grid.major = element_line(color = "grey90", linewidth = 0.3),
+    panel.grid.minor = element_blank(),
+    plot.margin = margin(t = 10, r = 5, b = 10, l = 10)
+  )
+
+# Bar plots for seasonal fluctuations and diurnal amplitudes
+p_fluctuations <- ggplot(seasonal_fluctuations, aes(x = plant_type, y = vwc_range, fill = ID)) +
+  geom_col(position = "dodge", alpha = 0.8, width = 0.7) +
+  annotate("text", x = 1.5, y = 0.23, label = "***", size = 6, fontface = "bold") +
+  scale_fill_manual(
+    values = c(
+      # Dicots - purple/blue palette (viridis/plasma inspired)
+      "Control_216" = "#404688FF",    # V. americana
+      "Control_249" = "#440154FF",    # P. tenuifolium
+      "Control_256" = "#7057a2ff",    # P. decorticans
+      "Control_315" = "#4462acff",    # P. decorticans
+      "Control_211" = "#265f7aff",    # L. octandra
+      
+      # Palms - green palette (viridis inspired)
+      "palm_1" = "#7AD151FF",         # A. vulgare
+      "palm_2" = "#22A884FF"          # O. distichus
+    ),
+    labels = c(
+      "Control_216" = expression(italic("V. americana")), 
+      "Control_249" = expression(italic("P. tenuifolium")),
+      "Control_256" = expression(italic("P. decorticans")), 
+      "Control_315" = expression(italic("P. decorticans")),
+      "Control_211" = expression(italic("L. octandra")),
+      "palm_1" = expression(italic("A. vulgare")), 
+      "palm_2" = expression(italic("O. distichus"))
+    )
+  ) +
+  labs(x = "", 
+       y = "Seasonal ΔVWC (m³/m³)",
+       title = "Seasonal Magnitude") +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    axis.title = element_text(size = 11, face = "bold"),
+    axis.text = element_text(size = 10),
+    legend.position = "none",  # Remove legend from this plot
+    panel.grid.major.x = element_blank(),
+    panel.grid.major.y = element_line(color = "grey90", linewidth = 0.3),
+    panel.grid.minor = element_blank(),
+    plot.margin = margin(t = 10, r = 10, b = 10, l = 5)
+  )
+
+p_diurnal_amplitudes <- ggplot(diurnal_amplitudes, aes(x = plant_type, y = q99_diurnal_amplitude, fill = ID)) +
+  geom_col(position = "dodge", alpha = 0.8, width = 0.7) +
+  annotate("text", x = 1.5, y = 0.05, label = "**", size = 6, fontface = "bold") +
+  scale_fill_manual(values = c(
+      # Dicots - purple/blue palette (viridis/plasma inspired)
+      "Control_216" = "#404688FF",    # V. americana
+      "Control_249" = "#440154FF",    # P. tenuifolium
+      "Control_256" = "#7057a2ff",    # P. decorticans
+      "Control_315" = "#4462acff",    # P. decorticans
+      "Control_211" = "#265f7aff",    # L. octandra
+      
+      # Palms - green palette (viridis inspired)
+      "palm_1" = "#7AD151FF",         # A. vulgare
+      "palm_2" = "#22A884FF"          # O. distichus
+    ),
+    labels = c(
+      "Control_216" = expression(italic("V. americana")), 
+      "Control_249" = expression(italic("P. tenuifolium")),
+      "Control_256" = expression(italic("P. decorticans")), 
+      "Control_315" = expression(italic("P. decorticans")),
+      "Control_211" = expression(italic("L. octandra")),
+      "palm_1" = expression(italic("A. vulgare")), 
+      "palm_2" = expression(italic("O. distichus"))
+    )) +
+  labs(x = "", 
+       y = "Diurnal max ΔVWC (m³/m³)",
+       title = "Diurnal Magnitude") +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    axis.title = element_text(size = 11, face = "bold"),
+        legend.position = "none",  # Remove legend from this panel
+    panel.grid.major.x = element_blank(),
+    panel.grid.major.y = element_line(color = "grey90", linewidth = 0.3),
+    panel.grid.minor = element_blank(),
+    plot.margin = margin(t = 10, r = 10, b = 5, l = 5)
+  )
+
+# Precipitation and VPD Plot
+p_precipitation <- ggplot() +
+  # Precipitation bars
+  geom_col(data = daily_aggregated, 
+           aes(x = date, y = Daily_Rainfall), 
+           fill = "#2166ac", alpha = 0.8) +
+  
+  # VPD line (scaled to fit with new 0-5 range)
+  geom_line(data = daily_aggregated, 
+            aes(x = date, y = daily_max_vpd * 12), 
+            color = "red3", linewidth = 0.38, alpha = 0.4) +
+  
+  # Primary y-axis for precipitation with secondary axis 0-5 range
+  scale_y_continuous(
+    name = "Precipitation (mm)",
+    expand = c(0, 0),
+    limits = c(0, 60),  # Set fixed limit to ensure 0-5 kPa range on secondary axis
+    breaks = seq(0, 60, by = 10),
+    # Secondary y-axis scaled to 0-5 kPa range
+    sec.axis = sec_axis(~ . / 12, 
+                        name = "VPD (kPa)",
+                        breaks = seq(0, 5, by = 1))
+  ) +
+  coord_cartesian(ylim = c(0,55))+
+  
+  # X-axis formatting
+  scale_x_date(
+    date_labels = "%b", 
+    date_breaks = "1 month",
+    expand = c(0.01, 0)
+  ) +
+  
+  labs(
+    x = "",
+    y = "Precipitation (mm)"
+  ) +
+  
+  # Add text annotations in top left corner
+  annotate("text", x = as.Date("2023-07-08"), y = 43, 
+           label = c("VPD daily max" = expression(VPD[daily][99^th])), 
+           color = "red3", size = 2.5, hjust = 0) +
+  annotate("text", x = as.Date("2023-07-08"), y = 37, 
+           label = "Precipitation", 
+           color = "#2166ac", size = 2.5, hjust = 0) +
+  
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.title = element_text(size = 11, face = "bold"),
+    axis.text = element_text(size = 10),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.grid.major = element_line(color = "grey90", linewidth = 0.3),
+    panel.grid.minor = element_blank(),
+    plot.margin = margin(t = 5, r = 5, b = 2, l = 10),
+    legend.position = "none"  # Remove legend completely
+  )
+
+
+# Display the final 4-panel plot
+# Create 4-panel layout
+left_panel <- p_vwc_timeseries / p_precipitation + 
+  plot_layout(heights = c(3, 1)) 
+
+right_panel <- p_fluctuations / p_diurnal_amplitudes +
+  plot_layout(heights = c(1, 1))
+
+# Extract legend from p_fluctuations before removing it
+legend_plot <- ggplot(seasonal_fluctuations, aes(x = plant_type, y = vwc_range, fill = ID)) +
+  geom_col(position = "dodge", alpha = 0.8, width = 0.7) +
+  scale_fill_manual(
+    values = c(
+      "Control_216" = "#404688FF", "Control_249" = "#440154FF", 
+      "Control_256" = "#7057a2ff", "Control_315" = "#4462acff", 
+      "Control_211" = "#265f7aff", "palm_1" = "#7AD151FF", 
+      "palm_2" = "#22A884FF"
+    ),
+    labels = c(
+      "Control_216" = expression(italic("V. americana")), 
+      "Control_249" = expression(italic("P. tenuifolium")),
+      "Control_256" = expression(italic("P. decorticans")), 
+      "Control_315" = expression(italic("P. decorticans")),
+      "Control_211" = expression(italic("L. octandra")),
+      "palm_1" = expression(italic("A. vulgare")), 
+      "palm_2" = expression(italic("O. distichus"))
+    )
+  ) +
+  guides(
+    fill = guide_legend(
+      title = "Specimen",
+      title.position = "top",
+      title.hjust = 0.5,
+      nrow = 1,  # Arrange horizontally instead of vertically
+      keywidth = unit(0.8, "cm"),
+      keyheight = unit(0.6, "cm")
+    )
+  ) +
+  theme_void() +
+  theme(
+    legend.position = "bottom",
+    legend.title = element_text(size = 11, face = "bold"),
+    legend.text = element_text(size = 9),
+    legend.margin = margin(t = 10)
+  )
+
+# Extract just the legend
+legend_grob <- get_legend(legend_plot)
+
+# Create main plot panel without legend
+main_plot <- (left_panel | right_panel) + 
+  plot_layout(widths = c(2.2, 0.8))
+
+# Combine main plot with legend at bottom
+final_4panel_plot <- main_plot / legend_grob + 
+  plot_layout(heights = c(1, 0.1)) +  # Main plot takes most space, legend small
+  plot_annotation(
+    caption = "Data: FDR sensors, 30 min intervals, July-Dec 2023 | Precipitation: Daily totals | VPD: Daily 99th percentile | Diurnal max ΔVWC: 99th percentile",
+    theme = theme(
+      plot.caption = element_text(size = 8, color = "grey50", hjust = 0),
+      plot.margin = margin(t = 5, r = 5, b = 15, l = 5)
+    )
+  )
+
+# Display the final 4-panel plot
+print(final_4panel_plot)
+
+print(final_4panel_plot)
+
+# ggsave("Figures/revision_plots/Figure1.png", 
+#        plot = final_4panel_plot, 
+#        width = 11, height = 9, dpi = 300, bg = "white")
+```
+
+
+```{r theta, include = FALSE, warning=FALSE, message=FALSE}
+# Calculate theta metrics for each specimen
+theta_metrics <- amaz %>%
+  group_by(ID, species, plant_type) %>%
+  summarise(
+    theta_t = max(vwc, na.rm = TRUE),                    # Maximum turgid water content
+    theta_d = min(vwc, na.rm = TRUE),                    # Minimum depleted water content  
+    theta_mean = mean(vwc, na.rm = TRUE),                # Mean water content
+    theta_sd = sd(vwc, na.rm = TRUE),                    # Standard deviation
+    cv_percent = (sd(vwc, na.rm = TRUE) / mean(vwc, na.rm = TRUE)) * 100,  # Coefficient of variation
+    absolute_water_loss = max(vwc, na.rm = TRUE) - min(vwc, na.rm = TRUE), # Seasonal absolute water loss
+    water_deficit_percent = ((max(vwc, na.rm = TRUE) - min(vwc, na.rm = TRUE)) / max(vwc, na.rm = TRUE)) * 100, # Water deficit %
+    .groups = 'drop'
+  ) %>%
+  mutate(
+    plant_type = factor(plant_type, levels = c("Palm", "Dicot"))
+  )
+
+# Add diurnal max amplitude from previous calculation
+theta_metrics <- theta_metrics %>%
+  left_join(
+    diurnal_amplitudes %>% select(ID, q99_diurnal_amplitude),
+    by = "ID"
+  ) %>%
+  rename(diurnal_max_amplitude = q99_diurnal_amplitude)
+
+# Statistical analysis functions
+perform_enhanced_permutation_test <- function(group1, group2, n_perm = 5000) {
+  if(length(group1) < 1 || length(group2) < 1) {
+    return(list(p_value = NA, observed_diff = NA))
+  }
+  
+  observed_diff <- mean(group1) - mean(group2)
+  combined <- c(group1, group2)
+  n1 <- length(group1)
+  
+  perm_diffs <- replicate(n_perm, {
+    shuffled <- sample(combined)
+    mean(shuffled[1:n1]) - mean(shuffled[(n1+1):length(combined)])
+  })
+  
+  p_value <- mean(abs(perm_diffs) >= abs(observed_diff))
+  return(list(p_value = p_value, observed_diff = observed_diff))
+}
+
+calculate_robust_effect_size <- function(group1, group2) {
+  n1 <- length(group1)
+  n2 <- length(group2)
+  
+  group1 <- group1[is.finite(group1)]
+  group2 <- group2[is.finite(group2)]
+  n1 <- length(group1)
+  n2 <- length(group2)
+  
+  if(n1 < 1 || n2 < 1) {
+    return(list(effect_size = NA, method = "Insufficient data", reliable = FALSE))
+  }
+  
+  if(n1 < 3 || n2 < 3) {
+    # Glass's delta for small samples
+    if(n1 > 1 && n2 > 1) {
+      sd1 <- sd(group1)
+      sd2 <- sd(group2)
+      denominator <- ifelse(sd1 > sd2, sd1, sd2)
+      if(denominator == 0) {
+        combined_range <- max(c(group1, group2)) - min(c(group1, group2))
+        denominator <- combined_range / 4
+      }
+    } else {
+      if(n1 > 1) {
+        denominator <- sd(group1)
+      } else if(n2 > 1) {
+        denominator <- sd(group2)
+      } else {
+        combined_range <- max(c(group1, group2)) - min(c(group1, group2))
+        denominator <- combined_range / 4
+      }
+    }
+    
+    glass_delta <- (mean(group1) - mean(group2)) / denominator
+    return(list(effect_size = glass_delta, method = "Glass's delta", reliable = n1 >= 2 && n2 >= 2))
+  } else {
+    # Cohen's d for adequate sample sizes
+    pooled_sd <- sqrt(((n1-1) * var(group1) + (n2-1) * var(group2)) / (n1 + n2 - 2))
+    cohens_d <- (mean(group1) - mean(group2)) / pooled_sd
+    return(list(effect_size = cohens_d, method = "Cohen's d", reliable = TRUE))
+  }
+}
+
+# Statistical analysis
+perform_final_theta_analysis <- function(metrics_data) {
+  variables <- c("theta_t", "theta_d", "theta_mean", "cv_percent", 
+                "absolute_water_loss", "water_deficit_percent", "diurnal_max_amplitude")
+  
+  results <- list()
+  
+  for(var in variables) {
+    palm_values <- metrics_data[[var]][metrics_data$plant_type == "Palm"]
+    dicot_values <- metrics_data[[var]][metrics_data$plant_type == "Dicot"]
+    
+    palm_values <- palm_values[is.finite(palm_values)]
+    dicot_values <- dicot_values[is.finite(dicot_values)]
+    
+    palm_mean <- mean(palm_values)
+    palm_sd <- ifelse(length(palm_values) > 1, sd(palm_values), NA)
+    dicot_mean <- mean(dicot_values)
+    dicot_sd <- ifelse(length(dicot_values) > 1, sd(dicot_values), NA)
+    
+    # Effect size
+    effect_result <- calculate_robust_effect_size(palm_values, dicot_values)
+    effect_size <- effect_result$effect_size
+    
+    # Permutation test
+    perm_result <- perform_enhanced_permutation_test(palm_values, dicot_values)
+    perm_p <- perm_result$p_value
+    
+    # One-sample t-test (dicots vs palm mean)
+    onesample_t_p <- NA
+    if(length(dicot_values) >= 3) {
+      tryCatch({
+        onesample_t_result <- t.test(dicot_values, mu = palm_mean)
+        onesample_t_p <- onesample_t_result$p.value
+      }, error = function(e) {})
+    }
+    
+    # Store results
+    results[[var]] <- list(
+      variable = var,
+      palm_mean = palm_mean,
+      palm_sd = palm_sd,
+      dicot_mean = dicot_mean,
+      dicot_sd = dicot_sd,
+      difference = palm_mean - dicot_mean,
+      percent_difference = ((palm_mean - dicot_mean) / abs(dicot_mean)) * 100,
+      effect_size = effect_size,
+      perm_p = perm_p,
+      onesample_t_p = onesample_t_p
+    )
+  }
+  
+  return(results)
+}
+
+# Run analysis
+theta_results <- perform_final_theta_analysis(theta_metrics)
+
+# Create specimen table (Table 1 format)
+specimen_table <- theta_metrics %>%
+  select(ID, species, plant_type, theta_t, theta_d, theta_mean, theta_sd, 
+         cv_percent, absolute_water_loss, water_deficit_percent, diurnal_max_amplitude) %>%
+  arrange(plant_type, species) %>%
+  mutate(
+    theta_mean_formatted = sprintf("%.3f ± %.3f", theta_mean, theta_sd),
+    cv_formatted = sprintf("%.1f", cv_percent),
+    deficit_formatted = sprintf("%.1f%%", water_deficit_percent),
+    theta_t = round(theta_t, 3),
+    theta_d = round(theta_d, 3),
+    absolute_water_loss = round(absolute_water_loss, 3),
+    diurnal_max_amplitude = round(diurnal_max_amplitude, 3)
+  ) %>%
+  select(species, theta_t, theta_d, theta_mean_formatted, cv_formatted, 
+         absolute_water_loss, deficit_formatted, diurnal_max_amplitude)
+
+# Print Table 1
+cat("Table 1: Stem water content metrics by specimen\n")
+cat("Specimen\tθt\tθd\tθmean\tCV %\tAbsolute water loss\tWater Deficit %\tMax Diurnal Amplitude (99th)\n")
+
+for(i in 1:nrow(specimen_table)) {
+  cat(sprintf("%s\t%.3f\t%.3f\t%s\t%s\t%.3f\t%s\t%.3f\n",
+              specimen_table$species[i],
+              specimen_table$theta_t[i],
+              specimen_table$theta_d[i], 
+              specimen_table$theta_mean_formatted[i],
+              specimen_table$cv_formatted[i],
+              specimen_table$absolute_water_loss[i],
+              specimen_table$deficit_formatted[i],
+              specimen_table$diurnal_max_amplitude[i]))
+}
+
+# Statistical summary
+cat("\n=== STATISTICAL SUMMARY ===\n")
+cat("Sample sizes: Palm (n=2), Dicot (n=5)\n\n")
+
+# Key results for reporting
+theta_t_results <- theta_results$theta_t
+abs_loss_results <- theta_results$absolute_water_loss
+diurnal_results <- theta_results$diurnal_max_amplitude
+
+cat(sprintf("θt: Palm %.3f ± %.3f vs Dicot %.3f ± %.3f (d=%.2f, perm p=%.4f, t-test p=%.4f)\n",
+            theta_t_results$palm_mean, theta_t_results$palm_sd,
+            theta_t_results$dicot_mean, theta_t_results$dicot_sd,
+            theta_t_results$effect_size, theta_t_results$perm_p, theta_t_results$onesample_t_p))
+
+cat(sprintf("Absolute water loss: Palm %.3f ± %.3f vs Dicot %.3f ± %.3f (d=%.2f, perm p=%.4f, t-test p=%.4f)\n",
+            abs_loss_results$palm_mean, abs_loss_results$palm_sd,
+            abs_loss_results$dicot_mean, abs_loss_results$dicot_sd,
+            abs_loss_results$effect_size, abs_loss_results$perm_p, abs_loss_results$onesample_t_p))
+
+cat(sprintf("Diurnal amplitude: Palm %.3f ± %.3f vs Dicot %.3f ± %.3f (d=%.2f, perm p=%.4f, t-test p=%.4f)\n",
+            diurnal_results$palm_mean, diurnal_results$palm_sd,
+            diurnal_results$dicot_mean, diurnal_results$dicot_sd,
+            diurnal_results$effect_size, diurnal_results$perm_p, diurnal_results$onesample_t_p))
+
+```
+
+
+```{r diurnal_capacity_analysis, include = FALSE, warning=FALSE, message=FALSE}
+# Calculate daily VWC amplitude with relative scaling for diurnal capacity analysis
+diurnal_capacity <- amaz %>%
+  group_by(ID, date, species, plant_type) %>%
+  summarise(
+    daily_vwc_amplitude = max(vwc, na.rm = TRUE) - min(vwc, na.rm = TRUE),
+    daily_rwc_max = max(rwc, na.rm = TRUE),
+    daily_rwc_min = min(rwc, na.rm = TRUE),
+    n_obs = n(),
+    .groups = 'drop'
+  ) %>%
+  filter(n_obs >= 12)
+
+# CORRECTED: Get reference amplitudes from WELL-HYDRATED days only (RWC > 0.9)
+reference_amplitudes_corrected <- diurnal_capacity %>%
+  filter(daily_rwc_max > 0.95) %>%  # Only well-hydrated days for reference
+  group_by(ID) %>%
+  summarise(
+    vwc_amplitude_95th_wellhydrated = quantile(daily_vwc_amplitude, 0.95, na.rm = TRUE),
+    vwc_amplitude_max_wellhydrated = max(daily_vwc_amplitude, na.rm = TRUE),
+    n_wellhydrated_days = n(),
+    .groups = 'drop'
+  ) %>%
+  # Use maximum if we have limited well-hydrated days
+  mutate(
+    reference_amplitude = ifelse(n_wellhydrated_days >= 10, 
+                                vwc_amplitude_95th_wellhydrated, 
+                                vwc_amplitude_max_wellhydrated)
+  )
+
+# Add reference amplitudes and calculate relative capacity
+diurnal_capacity <- diurnal_capacity %>%
+  left_join(reference_amplitudes_corrected %>% 
+            select(ID, reference_amplitude), by = "ID") %>%
+  mutate(
+    relative_daily_amplitude = daily_vwc_amplitude / reference_amplitude
+  )
+
+# Calculate critical RWC thresholds (excluding RWC > 0.9 for stress analysis only)
+critical_thresholds <- diurnal_capacity %>%
+  filter(daily_rwc_max <= 0.95) %>%  # ONLY for critical/stress thresholds
+  group_by(ID, species, plant_type) %>%
+  summarise(
+    # Critical thresholds (stress analysis)
+    rwc_crit_10pct = {
+      crit_days <- relative_daily_amplitude <= 0.1
+      if(sum(crit_days, na.rm = TRUE) > 0) {
+        mean(daily_rwc_max[crit_days], na.rm = TRUE)
+      } else NA
+    },
+    rwc_crit_5pct = {
+      severe_days <- relative_daily_amplitude <= 0.05
+      if(sum(severe_days, na.rm = TRUE) > 0) {
+        mean(daily_rwc_max[severe_days], na.rm = TRUE)
+      } else NA
+    },
+    
+    # Standard deviations for critical thresholds
+    rwc_crit_10pct_sd = {
+      crit_days <- relative_daily_amplitude <= 0.1
+      if(sum(crit_days, na.rm = TRUE) > 1) {
+        sd(daily_rwc_max[crit_days], na.rm = TRUE)
+      } else NA
+    },
+    rwc_crit_5pct_sd = {
+      severe_days <- relative_daily_amplitude <= 0.05
+      if(sum(severe_days, na.rm = TRUE) > 1) {
+        sd(daily_rwc_max[severe_days], na.rm = TRUE)
+      } else NA
+    },
+    
+    # Minimum RWC observed
+    rwc_min = min(daily_rwc_max, na.rm = TRUE),
+    
+    # Stress day counts (from filtered data)
+    days_severe = sum(relative_daily_amplitude <= 0.05, na.rm = TRUE),
+    days_critical = sum(relative_daily_amplitude <= 0.1, na.rm = TRUE),
+    days_moderate = sum(relative_daily_amplitude > 0.1 & relative_daily_amplitude <= 0.2, na.rm = TRUE),
+    total_stress_days = n(),  # Total days analyzed for stress (RWC ≤ 0.9)
+    
+    .groups = 'drop'
+  )
+
+# Calculate optimal RWC using ENTIRE dataset (including RWC > 0.9)
+optimal_analysis <- diurnal_capacity %>%
+  # NO filtering - use all data for optimal analysis
+  group_by(ID, species, plant_type) %>%
+  summarise(
+    # Optimal RWC (where amplitude is ABOVE 50% of maximum capacity) - ALL DATA
+    rwc_optimal = {
+      optimal_days <- relative_daily_amplitude >= 0.5
+      if(sum(optimal_days, na.rm = TRUE) > 0) {
+        mean(daily_rwc_max[optimal_days], na.rm = TRUE)
+      } else NA
+    },
+    
+    # Standard deviation for optimal RWC
+    rwc_optimal_sd = {
+      optimal_days <- relative_daily_amplitude >= 0.5
+      if(sum(optimal_days, na.rm = TRUE) > 1) {
+        sd(daily_rwc_max[optimal_days], na.rm = TRUE)
+      } else NA
+    },
+    
+    # Alternative optimal definitions using all data
+    rwc_top10pct_amplitude = mean(daily_rwc_max[relative_daily_amplitude >= quantile(relative_daily_amplitude, 0.9, na.rm = TRUE)], na.rm = TRUE),
+    rwc_top25pct_amplitude = mean(daily_rwc_max[relative_daily_amplitude >= quantile(relative_daily_amplitude, 0.75, na.rm = TRUE)], na.rm = TRUE),
+    
+    # Day counts using all data
+    days_optimal = sum(relative_daily_amplitude >= 0.5, na.rm = TRUE),
+    total_days_all = n(),  # Total days in entire dataset
+    days_above_90pct_rwc = sum(daily_rwc_max > 0.9, na.rm = TRUE),
+    
+    .groups = 'drop'
+  )
+
+# Combine critical and optimal results
+combined_results <- critical_thresholds %>%
+  full_join(optimal_analysis, by = c("ID", "species", "plant_type"))
+
+# Create species name mapping
+species_mapping <- data.frame(
+  ID = c("Control_216", "Control_249", "Control_256", "Control_315", 
+         "Control_211", "palm_1", "palm_2"),
+  species_name = c("Vouacapoua americana", "Protium tenuifolium", "Protium decorticans", 
+                   "Protium decorticans", "Licania octandra", "Astrocaryum vulgare", 
+                   "Oenocarpus distichus")
+)
+
+# Create formatted table
+threshold_table <- combined_results %>%
+  left_join(species_mapping, by = "ID") %>%
+  mutate(
+    # Format RWCopt
+    rwc_opt_formatted = ifelse(!is.na(rwc_optimal) & !is.na(rwc_optimal_sd),
+                               sprintf("%.2f ± %.2f", rwc_optimal, rwc_optimal_sd),
+                               ifelse(!is.na(rwc_optimal), sprintf("%.2f", rwc_optimal), "NA")),
+    
+    # Format RWCcrit 
+    rwc_crit_formatted = ifelse(!is.na(rwc_crit_10pct) & !is.na(rwc_crit_10pct_sd),
+                                sprintf("%.2f ± %.2f", rwc_crit_10pct, rwc_crit_10pct_sd),
+                                ifelse(!is.na(rwc_crit_10pct), sprintf("< %.2f", rwc_crit_10pct), "NA")),
+    
+    # Format RWCmin
+    rwc_min_formatted = sprintf("%.2f", rwc_min),
+    
+    # Format dcrit (total critical days, then breakdown of severe and critical)
+    dcrit_formatted = sprintf("%d (%d, %d)", days_critical, days_severe, days_critical - days_severe),
+    
+    # Format dmod (moderate stress days)
+    dmod_formatted = sprintf("%d", days_moderate)
+  ) %>%
+  select(species_name, plant_type, rwc_opt_formatted, rwc_crit_formatted, 
+         rwc_min_formatted, dcrit_formatted, dmod_formatted) %>%
+  arrange(plant_type, species_name)
+
+# Print formatted table
+cat("=== THRESHOLD SUMMARY TABLE ===\n")
+cat("Specimen\tGroup\tRWCopt\tRWCcrit\tRWCmin\tdcrit (10%,5%)\tdmod (20%)\n")
+cat("--------\t-----\t------\t-------\t------\t--------------\t---------\n")
+
+for(i in 1:nrow(threshold_table)) {
+  cat(sprintf("%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+              threshold_table$species_name[i],
+              threshold_table$plant_type[i],
+              threshold_table$rwc_opt_formatted[i],
+              threshold_table$rwc_crit_formatted[i],
+              threshold_table$rwc_min_formatted[i],
+              threshold_table$dcrit_formatted[i],
+              threshold_table$dmod_formatted[i]))
+}
+
+# Summary by plant type
+threshold_summary <- combined_results %>%
+  group_by(plant_type) %>%
+  summarise(
+    n_species = n(),
+    # Critical thresholds (from stress analysis)
+    mean_rwc_crit = mean(rwc_crit_10pct, na.rm = TRUE),
+    sd_rwc_crit = sd(rwc_crit_10pct, na.rm = TRUE),
+    # Optimal RWC (from full dataset)
+    mean_rwc_opt = mean(rwc_optimal, na.rm = TRUE),
+    sd_rwc_opt = sd(rwc_optimal, na.rm = TRUE),
+    # Day counts
+    total_severe_days = sum(days_severe, na.rm = TRUE),
+    total_critical_days = sum(days_critical, na.rm = TRUE),
+    total_optimal_days = sum(days_optimal, na.rm = TRUE),
+    .groups = 'drop'
+  )
+
+# Print results
+cat("\n=== RWC THRESHOLD ANALYSIS (CORRECTED WITH WELL-HYDRATED REFERENCE) ===\n")
+print(threshold_summary)
+
+cat("\n=== INDIVIDUAL SPECIES PATTERNS ===\n")
+species_patterns <- combined_results %>%
+  select(species, plant_type, rwc_crit_10pct, rwc_optimal, rwc_top25pct_amplitude, 
+         days_severe, days_critical, days_moderate, days_optimal, 
+         total_stress_days, total_days_all, days_above_90pct_rwc) %>%
+  arrange(plant_type, species)
+print(species_patterns)
+
+# Diagnostic: Show data filtering impact
+cat("\n=== DIAGNOSTIC: Impact of RWC filtering ===\n")
+diagnostic_comparison <- diurnal_capacity %>%
+  group_by(ID, species, plant_type) %>%
+  summarise(
+    total_days = n(),
+    days_above_90pct = sum(daily_rwc_max > 0.9, na.rm = TRUE),
+    days_stress_analysis = sum(daily_rwc_max <= 0.9, na.rm = TRUE),
+    pct_excluded_from_stress = (sum(daily_rwc_max > 0.9, na.rm = TRUE) / n()) * 100,
+    mean_rwc_all_data = mean(daily_rwc_max, na.rm = TRUE),
+    mean_rwc_stress_data = mean(daily_rwc_max[daily_rwc_max <= 0.9], na.rm = TRUE),
+    .groups = 'drop'
+  )
+print(diagnostic_comparison)
+```
+
+```{r Fig 2 diurnal capacity, include = FALSE, warning = FALSE, message = FALSE}
+
+label_data <- amaz %>%
+  # Choose a specific date for label positioning (e.g., mid-September)
+  filter(timestamp >= as.POSIXct("2023-09-15", tz = "UTC") & 
+         timestamp <= as.POSIXct("2023-09-16", tz = "UTC")) %>%
+  group_by(ID) %>%
+  summarise(
+    vwc_at_date = mean(vwc, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  mutate(
+    label = case_when(
+      ID == "Control_256" ~ "Pouteria decorticans",
+      ID == "Control_315" ~ "Pouteria decorticans",
+      ID == "Control_211" ~ "Licania octandra",
+      ID == "Control_216" ~ "Vouacapoua americana",
+      ID == "Control_249" ~ "Protium tenuifolium", 
+      ID == "palm_1" ~ "Astrocaryum vulgare",
+      ID == "palm_2" ~ "Oenocarpus distichus"
+    ),
+    # Fixed x position (mid-September) for all labels
+    label_x = as.POSIXct("2023-08-01", tz = "UTC"),
+    # Y position slightly below the line value at that date
+    vwc_label = vwc_at_date - 0.01
+  )
+
+# Extract Daily Amplitude of vwc and plot it against rwc
+# Calculate daily VWC amplitude with relative scaling
+daily_amplitude_rwc <- amaz %>%
+  group_by(ID, date, species, plant_type) %>%
+  summarise(
+    daily_vwc_min = quantile(vwc, 0.01, na.rm = TRUE),
+    daily_vwc_max = quantile(vwc, 0.99, na.rm = TRUE),
+    daily_vwc_amplitude = max(vwc, na.rm = TRUE) - min(vwc, na.rm = TRUE),
+    daily_rwc_mean = mean(rwc, na.rm = TRUE),
+    daily_rwc_min = min(rwc, na.rm = TRUE),
+    daily_rwc_max = max(rwc, na.rm = TRUE),
+    daily_vwc_mean = mean(vwc, na.rm = TRUE),
+    n_obs = n(),
+    .groups = 'drop'
+  ) %>%
+  # Filter out days with insufficient data (less than 12 observations)
+  filter(n_obs >= 12) %>%
+  
+  # Calculate individual-specific 95th percentile VWC amplitude (maximum capacity)
+  group_by(ID, species, plant_type) %>%
+  mutate(
+    vwc_amplitude_95th = quantile(daily_vwc_amplitude, 0.95, na.rm = TRUE),
+    # Relative daily amplitude as proportion of maximum capacity
+    relative_daily_vwc_amplitude = daily_vwc_amplitude / vwc_amplitude_95th
+  ) %>%
+  ungroup()
+
+# Check the results
+cat("Summary of relative VWC amplitudes:\n")
+summary_stats <- daily_amplitude_rwc %>%
+  group_by(ID, species, plant_type) %>%
+  summarise(
+    # Original amplitude stats
+    mean_abs_amplitude = mean(daily_vwc_amplitude, na.rm = TRUE),
+    max_abs_amplitude = max(daily_vwc_amplitude, na.rm = TRUE),
+    amplitude_95th = first(vwc_amplitude_95th),
+
+    # Relative amplitude stats
+    mean_rel_amplitude = mean(relative_daily_vwc_amplitude, na.rm = TRUE),
+    max_rel_amplitude = max(relative_daily_vwc_amplitude, na.rm = TRUE),
+    min_rel_amplitude = min(relative_daily_vwc_amplitude, na.rm = TRUE),
+    
+    # Proportion of days with low relative amplitude
+    prop_low_capacity = mean(relative_daily_vwc_amplitude < 0.2, na.rm = TRUE),
+    prop_very_low_capacity = mean(relative_daily_vwc_amplitude < 0.1, na.rm = TRUE),
+    
+    n_days = n(),
+    .groups = 'drop'
+  )
+
+print(summary_stats)
+
+critical_thresholds <- daily_amplitude_rwc %>%
+  group_by(ID, species, plant_type) %>%
+  summarise(
+    # RWC when relative amplitude drops below 20% of capacity
+    rwc_at_20pct_capacity = {
+      low_capacity_days <- relative_daily_vwc_amplitude <= 0.2
+      if(sum(low_capacity_days, na.rm = TRUE) > 0) {
+        mean(daily_rwc_max[low_capacity_days], na.rm = TRUE)
+      } else NA
+    },
+    
+    # RWC when relative amplitude drops below 10% of capacity  
+    rwc_at_10pct_capacity = {
+      very_low_capacity_days <- relative_daily_vwc_amplitude <= 0.1
+      if(sum(very_low_capacity_days, na.rm = TRUE) > 0) {
+        mean(daily_rwc_max[very_low_capacity_days], na.rm = TRUE)
+      } else NA
+    },
+    
+    # Summary statistics
+    n_low_capacity_days = sum(relative_daily_vwc_amplitude <= 0.2, na.rm = TRUE),
+    n_very_low_capacity_days = sum(relative_daily_vwc_amplitude <= 0.1, na.rm = TRUE),
+    
+    .groups = 'drop'
+  )
+
+cat("\nCRITICAL RWC THRESHOLDS BASED ON RELATIVE CAPACITY:\n")
+print(critical_thresholds)
+
+# Statistical comparison between plant types
+capacity_comparison <- daily_amplitude_rwc %>%
+  group_by(plant_type) %>%
+  summarise(
+    mean_rel_amplitude = mean(relative_daily_vwc_amplitude, na.rm = TRUE),
+    sd_rel_amplitude = sd(relative_daily_vwc_amplitude, na.rm = TRUE),
+    prop_below_20pct = mean(relative_daily_vwc_amplitude <= 0.2, na.rm = TRUE),
+    prop_below_10pct = mean(relative_daily_vwc_amplitude <= 0.1, na.rm = TRUE),
+    .groups = 'drop'
+  )
+
+cat("\nCAPACITY COMPARISON BY PLANT TYPE:\n")
+print(capacity_comparison)
+
+
+
+
+# Calculate critical RWC thresholds based on relative capacity - UPDATED
+critical_thresholds <- daily_amplitude_rwc %>%
+  # EXCLUDE days with very high RWC (>0.9) from threshold analysis
+  filter(daily_rwc_max <= 0.9) %>%
+  group_by(ID, species, plant_type) %>%
+  summarise(
+    # RWC when relative amplitude drops below 20% of capacity
+    rwc_at_20pct_capacity = {
+      low_capacity_days <- relative_daily_vwc_amplitude <= 0.2
+      if(sum(low_capacity_days, na.rm = TRUE) > 0) {
+        mean(daily_rwc_max[low_capacity_days], na.rm = TRUE)
+      } else NA
+    },
+    
+    # RWC when relative amplitude drops below 10% of capacity  
+    rwc_at_10pct_capacity = {
+      very_low_capacity_days <- relative_daily_vwc_amplitude <= 0.1
+      if(sum(very_low_capacity_days, na.rm = TRUE) > 0) {
+        mean(daily_rwc_max[very_low_capacity_days], na.rm = TRUE)
+      } else NA
+    },
+    
+    # RWC when relative amplitude drops below 5% of capacity - NEW
+    rwc_at_5pct_capacity = {
+      very_very_low_capacity_days <- relative_daily_vwc_amplitude <= 0.05
+      if(sum(very_very_low_capacity_days, na.rm = TRUE) > 0) {
+        mean(daily_rwc_max[very_very_low_capacity_days], na.rm = TRUE)
+      } else NA
+    },
+    # Summary statistics - excluding high RWC days
+    n_low_capacity_days = sum(relative_daily_vwc_amplitude <= 0.2, na.rm = TRUE),
+    n_very_low_capacity_days = sum(relative_daily_vwc_amplitude <= 0.1, na.rm = TRUE),
+    n_severe_stress_days = sum(relative_daily_vwc_amplitude <= 0.05, na.rm = TRUE),
+    
+    # Total days analyzed (excluding >0.9 RWC)
+    n_days_analyzed = n(),
+    
+    # Additional stats for context
+    min_rwc_analyzed = quantile(daily_rwc_max, 0.01, na.rm = TRUE),
+    max_rwc_analyzed = quantile(daily_rwc_max, 0.99, na.rm = TRUE),
+
+    .groups = 'drop'
+  )
+
+cat("\nCRITICAL RWC THRESHOLDS BASED ON RELATIVE CAPACITY (excluding RWC > 0.9):\n")
+print(critical_thresholds)
+
+# Statistical comparison between plant types - UPDATED
+capacity_comparison <- daily_amplitude_rwc %>%
+  # Create separate analyses for all data vs. filtered data
+  mutate(
+    data_subset = ifelse(daily_rwc_max <= 0.9, "stress_analysis", "all_data")
+  ) %>%
+  group_by(plant_type, data_subset) %>%
+  summarise(
+    mean_rel_amplitude = mean(relative_daily_vwc_amplitude, na.rm = TRUE),
+    sd_rel_amplitude = sd(relative_daily_vwc_amplitude, na.rm = TRUE),
+    prop_below_20pct = mean(relative_daily_vwc_amplitude <= 0.2, na.rm = TRUE),
+    prop_below_10pct = mean(relative_daily_vwc_amplitude <= 0.1, na.rm = TRUE),
+    prop_below_5pct = mean(relative_daily_vwc_amplitude <= 0.05, na.rm = TRUE),
+    n_days = n(),
+    .groups = 'drop'
+  )
+
+cat("\nCAPACITY COMPARISON BY PLANT TYPE:\n")
+print(capacity_comparison)
+
+
+
+# Updated plot with trend line labels and italic species names
+p_relative_amplitude <- ggplot(daily_amplitude_rwc, aes(x = daily_rwc_max, y = relative_daily_vwc_amplitude)) +
+  geom_point(aes(color = ID, shape = plant_type), size = 2, alpha = 0.7) +
+  geom_smooth(aes(color = plant_type), method = "gam", se = TRUE, alpha = 0.3, linewidth = 1, span = 0.75) +
+  
+  # Add horizontal lines for interpretation - including 5% threshold
+  geom_hline(yintercept = 0.05, linetype = "solid", color = "darkred", alpha = 0.9, linewidth = 1.2) +
+  geom_hline(yintercept = 0.1, linetype = "solid", color = "red", alpha = 0.8) +
+  geom_hline(yintercept = 0.2, linetype = "dashed", color = "orange", alpha = 0.8) +
+  geom_hline(yintercept = 0.5, linetype = "dotted", color = "grey50", alpha = 0.7) +
+  
+  # Add vertical line at RWC = 0.9 to show threshold analysis cutoff
+  geom_vline(xintercept = 0.95, linetype = "longdash", color = "blue", alpha = 0.7, linewidth = 1) +
+  
+  # Updated color scale with all IDs - dicots in purple/blue palette, palms in green palette
+  scale_color_manual(
+    values = c(
+      # Dicots - purple/blue palette (viridis/plasma inspired)
+      "Control_216" = "#404688FF",    # V. americana (original)
+      "Control_249" = "#440154FF",    # P. tenuifolium (original)
+      "Control_256" = "#7057a2ff",    # Pouteria decorticans (new - medium purple)
+      "Control_315" = "#4462acff",    # Pouteria decorticans (new - blue-purple)
+      "Control_211" = "#265f7aff",    # Licania octandra (new - slate blue)
+      
+      # Palms - green palette (viridis inspired)
+      "palm_1" = "#7AD151FF",         # A. vulgare (original)
+      "palm_2" = "#22A884FF",         # O. distichus (original)
+      
+      # Plant type colors for geom_smooth
+      "Dicot" = "#632472ff",          # Purple for dicot trend line
+      "Palm" = "#66a14aff"            # Green for palm trend line
+    ),
+    labels = c(
+      "Control_216" = expression(italic("V. americana")), 
+      "Control_249" = expression(italic("P. tenuifolium")),
+      "Control_256" = expression(italic("P. decorticans")), 
+      "Control_315" = expression(italic("P. decorticans")),
+      "Control_211" = expression(italic("L. octandra")),
+      "palm_1" = expression(italic("A. vulgare")), 
+      "palm_2" = expression(italic("O. distichus"))
+    ),
+    breaks = c("Control_216", "Control_249", "Control_256", "Control_315", 
+               "Control_211", "palm_1", "palm_2"),  # Only show species in legend
+    guide = "legend"
+  ) +
+  
+  scale_shape_manual(
+    values = c("Palm" = 16, "Dicot" = 17),
+    guide = "none"  # Remove shape legend completely
+  ) +
+  
+  scale_x_continuous(
+    limits = c(0.65, 1.0),
+    breaks = seq(0.65, 1.0, by = 0.05),
+    expand = c(0.01, 0)
+  ) +
+  
+  scale_y_continuous(
+    labels = scales::percent_format(accuracy = 1),
+    limits = c(-0.1, 1),
+    breaks = seq(0, 1, by = 0.2),
+    expand = c(0.02, 0)
+  ) +
+  coord_cartesian(ylim = c(0, 1)) +  # Focus y-axis on 0 to 1 range
+  labs(
+    x = "Daily Maximum Stem RWC",
+    y = "Relative Daily Δθ\n(% of Maximum Capacity)",
+    title = "Diurnal Water Discharge Capacity under Seasonal Water Deficit",
+    subtitle = "thresholds: 5% (dark red), 10% (red), 20% (orange), 50% (grey) | Blue line: RWC=0.95 cutoff"
+  ) +
+  
+  # Add capacity zone annotations - only for RWC ≤ 0.9
+  annotate("rect", xmin = 0.65, xmax = 0.95, ymin = 0, ymax = 0.05,
+           fill = "darkred", alpha = 0.08) +
+  annotate("rect", xmin = 0.65, xmax = 0.95, ymin = 0.05, ymax = 0.1,
+           fill = "red", alpha = 0.05) +
+  annotate("rect", xmin = 0.65, xmax = 0.95, ymin = 0.1, ymax = 0.2,
+           fill = "orange", alpha = 0.05) +
+  
+  annotate("rect", xmin = 0.95, xmax = 1.0, ymin = 0, ymax = 0.05,
+           fill = "lightblue", alpha = 0.08) +
+  annotate("rect", xmin = 0.95, xmax = 1.0, ymin = 0.05, ymax = 0.1,
+           fill = "lightblue", alpha = 0.05) +
+  annotate("rect", xmin = 0.95, xmax = 1.0, ymin = 0.1, ymax = 0.2,
+           fill = "lightblue", alpha = 0.05) +
+  
+  # Update text annotations for stress zones
+  annotate("text", x = 0.71, y = 0.025, label = "<5%",
+           hjust = 0, vjust = 0.5, size = 3, color = "darkred", fontface = "bold") +
+  annotate("text", x = 0.71, y = 0.075, label = "5-10%",
+           hjust = 0, vjust = 0.5, size = 3, color = "red") +
+  annotate("text", x = 0.71, y = 0.15, label = "10-20%",
+           hjust = 0, vjust = 0.5, size = 3, color = "orange") +
+ annotate("text", x = 0.955, y = 0.025, label = "Well hydrated",
+           hjust = 0, vjust = 0.5, size = 3, color = "darkblue", fontface = "bold") +
+  
+# Add custom legend for geom_smooth lines in top left corner with shapes
+  # Triangle for Dicots
+  annotate("point", x = 0.68, y = 0.95, 
+           color = "#632472ff", size = 3, shape = 17, alpha = 0.8) +
+  annotate("text", x = 0.70, y = 0.95, label = "Dicots", 
+           color = "#632472ff", size = 3.5, fontface = "bold", hjust = 0) +
+  # Circle for Palms
+  annotate("point", x = 0.68, y = 0.90, 
+           color = "#66a14aff", size = 3, shape = 16, alpha = 0.8) +
+  annotate("text", x = 0.70, y = 0.90, label = "Palms", 
+           color = "#66a14aff", size = 3.5, fontface = "bold", hjust = 0) +
+
+  theme_bw(base_size = 12) +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    plot.subtitle = element_text(size = 10, color = "grey40"),
+    axis.title = element_text(size = 11, face = "bold"),
+    legend.position = "bottom",
+    legend.box = "horizontal",
+    # Adjust legend to handle more species with italic formatting
+    legend.text = element_text(size = 9),
+    legend.title = element_text(size = 11, face = "bold"),
+    legend.key.size = unit(0.8, "cm"),
+    legend.spacing.x = unit(0.4, "cm"),
+    legend.margin = margin(t = 10),
+    # Ensure plot area is clipped properly
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.5)
+  ) +
+  
+  # Enhanced legend guides - only species colors at bottom
+  guides(
+    color = guide_legend(
+      override.aes = list(size = 4, alpha = 1, shape = 16), 
+      ncol = 7,
+      title = "",
+      title.position = "bottom"
+    )
+  )
+
+windows(width = 14, height = 8);print(p_relative_amplitude)
+
+ggsave("Figures/revision_plots/p_relative_amplitude_updated_95_Doc_thesis.png", plot = p_relative_amplitude, 
+       width = 10, height = 6, dpi = 300)
+```
+
+```{r vpd_stress_analysis, include = FALSE, warning=FALSE, message=FALSE}
+# VPD Analysis During Stress Conditions Only (RWC ≤ 0.9)
+# This analysis examines whether amplitude reductions are VPD-driven or stomatal-regulated
+
+# Create daily plant summaries and filter for stress conditions only
+daily_plant_vpd_stress <- amaz %>%
+  group_by(date, ID, species, plant_type) %>%
+  summarise(
+    daily_max_rwc = max(rwc, na.rm = TRUE),
+    daily_min_rwc = min(rwc, na.rm = TRUE),
+    daily_mean_rwc = mean(rwc, na.rm = TRUE),
+    daily_vwc_amplitude = max(vwc, na.rm = TRUE) - min(vwc, na.rm = TRUE),
+    daily_rwc_amplitude = max(rwc, na.rm = TRUE) - min(rwc, na.rm = TRUE),
+    n_obs = n(),
+    .groups = 'drop'
+  ) %>%
+  filter(n_obs >= 12) %>%  # Ensure sufficient daily observations
+  
+  # CRITICAL FILTER: Only analyze stress conditions (RWC ≤ 0.9)
+  filter(daily_max_rwc <= 0.95) %>%
+  
+  # Join with VPD data
+  left_join(daily_aggregated %>% select(date, daily_max_vpd), by = "date") %>%
+  filter(!is.na(daily_max_vpd))
+
+cat("=== STRESS CONDITIONS DATA SUMMARY ===\n")
+cat("Total observations in stress analysis:", nrow(daily_plant_vpd_stress), "\n")
+cat("RWC range in analysis:", round(min(daily_plant_vpd_stress$daily_max_rwc), 3), "to", round(max(daily_plant_vpd_stress$daily_max_rwc), 3), "\n")
+
+# Calculate relative diurnal capacity during stress
+daily_plant_vpd_stress_capacity <- daily_plant_vpd_stress %>%
+  group_by(ID, species, plant_type) %>%
+  mutate(
+    species_label = case_when(
+      ID == "Control_216" ~ "V. americana",
+      ID == "Control_249" ~ "P. tenuifolium", 
+      ID == "Control_256" ~ "P. decorticans",
+      ID == "Control_315" ~ "P. decorticans",
+      ID == "Control_211" ~ "L. octandra",
+      ID == "palm_1" ~ "A. vulgare",
+      ID == "palm_2" ~ "O. distichus",
+      TRUE ~ species
+    )
+  ) %>%
+  ungroup()
+
+# CORRECTED: Get reference amplitudes from WELL-HYDRATED days only (RWC > 0.9)
+reference_amplitudes_corrected <- amaz %>%
+  group_by(date, ID) %>%
+  summarise(
+    daily_vwc_amplitude = max(vwc, na.rm = TRUE) - min(vwc, na.rm = TRUE),
+    daily_max_rwc = max(rwc, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  # CRITICAL: Only use well-hydrated days (RWC > 0.9) for reference calculation
+  filter(daily_max_rwc > 0.95) %>%
+  group_by(ID) %>%
+  summarise(
+    vwc_amplitude_95th_wellhydrated = quantile(daily_vwc_amplitude, 0.95, na.rm = TRUE),
+    vwc_amplitude_max_wellhydrated = max(daily_vwc_amplitude, na.rm = TRUE),
+    n_wellhydrated_days = n(),
+    .groups = 'drop'
+  ) %>%
+  # Use maximum if we have limited well-hydrated days
+  mutate(
+    reference_amplitude = ifelse(n_wellhydrated_days >= 10, 
+                                vwc_amplitude_95th_wellhydrated, 
+                                vwc_amplitude_max_wellhydrated)
+  )
+
+# Diagnostic: Check reference values
+cat("\n=== REFERENCE AMPLITUDE DIAGNOSTIC ===\n")
+print(reference_amplitudes_corrected)
+
+# Add corrected reference amplitudes and calculate relative capacity during stress
+daily_plant_vpd_stress_capacity <- daily_plant_vpd_stress_capacity %>%
+  left_join(reference_amplitudes_corrected %>% 
+            select(ID, reference_amplitude), by = "ID") %>%
+  mutate(
+    relative_daily_amplitude = daily_vwc_amplitude / reference_amplitude
+  )
+
+# Diagnostic: Check new amplitude range
+cat("\n=== CORRECTED AMPLITUDE RANGE ===\n")
+cat("Relative amplitude range:", 
+    paste(round(range(daily_plant_vpd_stress_capacity$relative_daily_amplitude, na.rm = TRUE), 3), collapse = " to "), "\n")
+
+# VPD categories for stress analysis
+daily_plant_vpd_stress_capacity <- daily_plant_vpd_stress_capacity %>%
+  mutate(
+    vpd_category = case_when(
+      daily_max_vpd <= 2.0 ~ "Low VPD (≤2.0 kPa)",
+      daily_max_vpd <= 3.0 ~ "Moderate VPD (2.0-3.0 kPa)",
+      daily_max_vpd <= 4.0 ~ "High VPD (3.0-4.0 kPa)",
+      TRUE ~ "Very High VPD (>4.0 kPa)"
+    ),
+    vpd_category = factor(vpd_category, levels = c("Low VPD (≤2.0 kPa)", "Moderate VPD (2.0-3.0 kPa)", 
+                                                   "High VPD (3.0-4.0 kPa)", "Very High VPD (>4.0 kPa)"))
+  )
+
+# Summary statistics by VPD categories DURING STRESS
+vpd_stress_summary <- daily_plant_vpd_stress_capacity %>%
+  group_by(plant_type, vpd_category) %>%
+  summarise(
+    n_stress_days = n(),
+    mean_rwc_stress = mean(daily_max_rwc, na.rm = TRUE),
+    sd_rwc_stress = sd(daily_max_rwc, na.rm = TRUE),
+    mean_amplitude_stress = mean(relative_daily_amplitude, na.rm = TRUE),
+    sd_amplitude_stress = sd(relative_daily_amplitude, na.rm = TRUE),
+    mean_vpd = mean(daily_max_vpd, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  filter(n_stress_days > 0)
+
+cat("\n=== VPD vs AMPLITUDE DURING STRESS CONDITIONS ===\n")
+print(vpd_stress_summary)
+
+# 1. VPD vs RWC during stress conditions
+p_vpd_rwc_stress <- daily_plant_vpd_stress_capacity %>%
+  ggplot(aes(x = daily_max_vpd, y = daily_max_rwc, color = species_label, shape = plant_type)) +
+  geom_point(size = 2, alpha = 0.7) +
+  geom_smooth(aes(color = species_label), method = "loess", se = FALSE, linewidth = 1, alpha = 0.8) +
+  
+  scale_color_manual(
+    values = c("V. americana" = "#404688FF", "P. tenuifolium" = "#440154FF", 
+               "P. decorticans" = "#7057a2ff", "L. octandra" = "#265f7aff",
+               "A. vulgare" = "#7AD151FF", "O. distichus" = "#22A884FF"),
+    name = "Species"
+  ) +
+  scale_shape_manual(values = c("Palm" = 16, "Dicot" = 17), name = "Plant Type") +
+  
+  labs(x = "Daily Max VPD (kPa)",
+       y = "Daily Max Stem RWC",
+       title = "VPD vs Stem Hydration During Stress",
+       subtitle = "Analysis restricted to days with RWC ≤ 0.9 (stress conditions only)") +
+  
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(size = 14, face = "bold")
+  )
+
+# 2. VPD vs Diurnal Amplitude during stress (KEY ANALYSIS) - CORRECTED
+p_vpd_amplitude_stress <- daily_plant_vpd_stress_capacity %>%
+  ggplot(aes(x = daily_max_vpd, y = relative_daily_amplitude * 100, color = species_label, shape = plant_type)) +
+  geom_point(size = 2, alpha = 0.7) +
+  geom_smooth(aes(color = species_label), method = "lm", se = FALSE, linewidth = 1, alpha = 0.5, lty = 2) +
+
+  # Add horizontal lines at percentage thresholds
+  geom_hline(yintercept = 50, linetype = "solid", alpha = 0.3, color = "orange", linewidth = 0.75) +
+  geom_hline(yintercept = 10, linetype = "solid", alpha = 0.3, color = "red", linewidth = 0.75) +
+  
+  scale_color_manual(
+    values = c("V. americana" = "#404688FF", "P. tenuifolium" = "#440154FF", 
+               "P. decorticans" = "#7057a2ff", "L. octandra" = "#265f7aff",
+               "A. vulgare" = "#7AD151FF", "O. distichus" = "#22A884FF"),
+    name = "Species"
+  ) +
+  scale_shape_manual(values = c("Palm" = 16, "Dicot" = 17), name = "Plant Type") +
+  
+  scale_y_continuous(
+    labels = function(x) paste0(x, "%"),
+    limits = c(0, 100),
+    breaks = seq(0, 100, by = 20)
+  ) +
+  
+  labs(x = "Daily Max VPD (kPa)",
+       y = "Relative Diurnal Stem Water Discharge (% of maximum capacity)",
+       title = "Correlation between VPD and relative diurnal water discharge from the stem during drought stress",
+       subtitle = "Is amplitude reduction VPD-driven or stomatal-regulated? (RWC ≤ 0.95 only)",
+       caption = "Orange line: 50% capacity | Red line: 10% capacity (critical)") +
+  
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(size = 14, face = "bold"),
+    plot.caption = element_text(size = 9, color = "grey50")
+  )
+
+# 3. Boxplot analysis by VPD categories during stress - CORRECTED
+p_vpd_category_stress <- daily_plant_vpd_stress_capacity %>%
+  ggplot(aes(x = vpd_category, y = relative_daily_amplitude * 100, fill = plant_type)) +
+  geom_boxplot(alpha = 0.7, outlier.alpha = 0.5) +
+  geom_hline(yintercept = 50, linetype = "dashed", alpha = 0.5, color = "orange") +
+  geom_hline(yintercept = 10, linetype = "dashed", alpha = 0.5, color = "red") +
+  
+  scale_fill_manual(
+    values = c("Palm" = "#7AD151FF", "Dicot" = "#404688FF"),
+    name = "Plant Type"
+  ) +
+  
+  scale_y_continuous(
+    labels = function(x) paste0(x, "%"),
+    limits = c(0, 100),
+    breaks = seq(0, 100, by = 20)
+  ) +
+  
+  labs(x = "VPD Category",
+       y = "Relative Diurnal Stem Water Discharge (% of maximum capacity)",
+       title = "Amplitude Response to VPD During Stress",
+       subtitle = "Comparison across VPD levels when RWC ≤ 0.9") +
+  
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "bottom"
+  )
+
+# 4. Direct VPD-Amplitude correlation during stress
+stress_correlations <- daily_plant_vpd_stress_capacity %>%
+  group_by(ID, species_label, plant_type) %>%
+  summarise(
+    n_stress_days = n(),
+    cor_vpd_rwc_stress = cor(daily_max_vpd, daily_max_rwc, use = "complete.obs"),
+    cor_vpd_amplitude_stress = cor(daily_max_vpd, relative_daily_amplitude, use = "complete.obs"),
+    mean_rwc_stress = mean(daily_max_rwc, na.rm = TRUE),
+    mean_amplitude_stress = mean(relative_daily_amplitude, na.rm = TRUE),
+    mean_vpd_stress = mean(daily_max_vpd, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  filter(n_stress_days >= 10)
+
+# 5. Compare VPD sensitivity between plant types during stress
+plant_type_stress_correlations <- stress_correlations %>%
+  group_by(plant_type) %>%
+  summarise(
+    n_individuals = n(),
+    mean_stress_days = mean(n_stress_days, na.rm = TRUE),
+    mean_cor_vpd_amplitude = mean(cor_vpd_amplitude_stress, na.rm = TRUE),
+    sd_cor_vpd_amplitude = sd(cor_vpd_amplitude_stress, na.rm = TRUE),
+    mean_amplitude_during_stress = mean(mean_amplitude_stress, na.rm = TRUE),
+    sd_amplitude_during_stress = sd(mean_amplitude_stress, na.rm = TRUE),
+    .groups = 'drop'
+  )
+
+# Display plots
+windows();print(p_vpd_rwc_stress)
+windows();print(p_vpd_amplitude_stress)
+windows();print(p_vpd_category_stress)
+
+# Print key results
+cat("\n=== STRESS CORRELATION ANALYSIS: VPD vs Amplitude (RWC ≤ 0.9) ===\n")
+print(stress_correlations)
+
+cat("\n=== PLANT TYPE COMPARISON DURING STRESS ===\n")
+print(plant_type_stress_correlations)
+
+# Statistical test: Is VPD-amplitude correlation different between plant types?
+palm_cors <- stress_correlations$cor_vpd_amplitude_stress[stress_correlations$plant_type == "Palm"]
+dicot_cors <- stress_correlations$cor_vpd_amplitude_stress[stress_correlations$plant_type == "Dicot"]
+
+# Remove NAs
+palm_cors <- palm_cors[!is.na(palm_cors)]
+dicot_cors <- dicot_cors[!is.na(dicot_cors)]
+
+if(length(palm_cors) > 0 && length(dicot_cors) > 0) {
+  cat("\n=== STATISTICAL COMPARISON: VPD-Amplitude Correlations During Stress ===\n")
+  cat("Palm VPD-amplitude correlations:", paste(round(palm_cors, 3), collapse = ", "), "\n")
+  cat("Dicot VPD-amplitude correlations:", paste(round(dicot_cors, 3), collapse = ", "), "\n")
+  cat("Palm mean correlation:", round(mean(palm_cors), 3), "±", round(sd(palm_cors), 3), "\n")
+  cat("Dicot mean correlation:", round(mean(dicot_cors), 3), "±", round(sd(dicot_cors), 3), "\n")
+  
+  # Interpretation
+  if(abs(mean(palm_cors, na.rm = TRUE)) < 0.3 && abs(mean(dicot_cors, na.rm = TRUE)) < 0.3) {
+    cat("\n=== INTERPRETATION ===\n")
+    cat("WEAK VPD-amplitude correlations in both groups suggest:\n")
+    cat("- Amplitude reductions are primarily STOMATAL-REGULATED rather than VPD-driven\n")
+    cat("- Plants actively control water use independent of atmospheric demand during stress\n")
+  } else if(abs(mean(dicot_cors, na.rm = TRUE)) > abs(mean(palm_cors, na.rm = TRUE))) {
+    cat("\n=== INTERPRETATION ===\n")
+    cat("STRONGER VPD-amplitude correlation in dicots suggests:\n")
+    cat("- Dicots more responsive to atmospheric demand during stress\n")
+    cat("- Palms show more stomatal regulation independent of VPD\n")
+  }
+}
+
+# Extreme VPD analysis during stress
+extreme_vpd_stress <- daily_plant_vpd_stress_capacity %>%
+  mutate(
+    extreme_vpd = daily_max_vpd > 2.8,
+    low_amplitude = relative_daily_amplitude < 0.2
+  ) %>%
+  group_by(species_label, plant_type) %>%
+  summarise(
+    total_stress_days = n(),
+    extreme_vpd_days = sum(extreme_vpd, na.rm = TRUE),
+    low_amplitude_days = sum(low_amplitude, na.rm = TRUE),
+    low_amp_during_extreme_vpd = sum(extreme_vpd & low_amplitude, na.rm = TRUE),
+    low_amp_during_normal_vpd = sum(!extreme_vpd & low_amplitude, na.rm = TRUE),
+    pct_low_amp_extreme_vpd = ifelse(extreme_vpd_days > 0, 
+                                     (low_amp_during_extreme_vpd / extreme_vpd_days) * 100, 0),
+    pct_low_amp_normal_vpd = ifelse((total_stress_days - extreme_vpd_days) > 0,
+                                    (low_amp_during_normal_vpd / (total_stress_days - extreme_vpd_days)) * 100, 0),
+    .groups = 'drop'
+  )
+
+cat("\n=== EXTREME VPD vs LOW AMPLITUDE DURING STRESS ===\n")
+print(extreme_vpd_stress)
+
+cat("\n=== SUMMARY: VPD vs Stomatal Control During Stress ===\n")
+cat("If low amplitude occurs equally under high and low VPD → STOMATAL CONTROL\n")
+cat("If low amplitude occurs more under high VPD → VPD LIMITATION\n")
+
+# Save the corrected supplementary figure
+# ggsave("Figures/revision_plots/Supplementary_VPD_amplitude_stress.png", 
+#        plot = p_vpd_amplitude_stress, 
+#        width = 10, height = 6, dpi = 300, bg = "white")
+
+```
+
+```{r soil_stem_relationship, include = FALSE, warning=FALSE, message=FALSE}
+# Apply soil jump correction to soil_wc data before processing
+cat("=== APPLYING SOIL JUMP CORRECTION TO SOIL DATA ===\n")
+
+# Process soil data with jump correction
+soil_wc_processed <- soil_wc %>%
+  mutate(
+    timestamp = as.POSIXct(timestamp, format = "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")
+  ) %>%
+  # Filter to amaz time period
+  filter(timestamp >= min(amaz$timestamp) & timestamp <= max(amaz$timestamp)) %>%
+  # Select relevant columns
+  dplyr::select(timestamp, gf_vwc_100cm_m3_m3) %>%
+  filter(!is.na(timestamp)) %>%
+  arrange(timestamp)
+
+# Detect and correct sudden jumps in soil water content data
+soil_jump_analysis <- soil_wc_processed %>%
+  arrange(timestamp) %>%
+  mutate(
+    # Calculate differences between consecutive observations
+    vwc_100_diff = c(NA, diff(gf_vwc_100cm_m3_m3)),
+    # Calculate rolling mean to identify baseline levels
+    vwc_100_rollmean = zoo::rollmean(gf_vwc_100cm_m3_m3, k = 48, fill = NA, align = "center")
+  )
+
+# Find the largest negative jump in 100cm data
+jump_threshold <- -0.02  # Same threshold as in met.r
+
+jump_100 <- soil_jump_analysis %>%
+  filter(!is.na(vwc_100_diff) & vwc_100_diff < jump_threshold) %>%
+  arrange(vwc_100_diff) %>%
+  slice(1)  # Get the largest negative jump
+
+if(nrow(jump_100) > 0) {
+  cat("Detected jump in 100cm soil data:\n")
+  cat("  Date:", format(jump_100$timestamp, "%Y-%m-%d %H:%M:%S"), "\n")
+  cat("  Jump size:", round(jump_100$vwc_100_diff, 4), "m³/m³\n")
+  
+  # Calculate correction factor (amount to add back)
+  correction_100 <- 0.006  #abs(jump_100$vwc_100_diff)
+  jump_time_100 <- jump_100$timestamp
+  
+} else {
+  cat("No significant jump detected in 100cm data with threshold", jump_threshold, "\n")
+  correction_100 <- 0
+  jump_time_100 <- as.POSIXct(NA)
+}
+
+# Apply correction to the data
+soil_wc_corrected <- soil_wc_processed %>%
+  mutate(
+    gf_vwc_100cm_m3_m3_corrected = case_when(
+      !is.na(jump_time_100) & timestamp >= jump_time_100 ~ gf_vwc_100cm_m3_m3 + correction_100,
+      TRUE ~ gf_vwc_100cm_m3_m3
+    ),
+    # Keep track of which data was corrected
+    corrected_100 = !is.na(jump_time_100) & timestamp >= jump_time_100
+  ) %>%
+  # Replace original with corrected data
+  mutate(gf_vwc_100cm_m3_m3 = gf_vwc_100cm_m3_m3_corrected) %>%
+  dplyr::select(timestamp, gf_vwc_100cm_m3_m3) %>%
+  # Remove duplicates by averaging
+  group_by(timestamp) %>%
+  summarise(gf_vwc_100cm_m3_m3 = mean(gf_vwc_100cm_m3_m3, na.rm = TRUE), .groups = 'drop') %>%
+  # Calculate relative soil water content (using 99th percentile as maximum)
+  mutate(
+    soil_rwc = gf_vwc_100cm_m3_m3 / 0.292612 # 99th percentile of 100cm soil water content (long-term soil moisture data - Meir et al. 2015)
+  )
+
+cat("Applied correction of +", round(correction_100, 4), "m³/m³ from", 
+    format(jump_time_100, "%Y-%m-%d %H:%M"), "\n")
+
+# Join corrected soil data to amaz dataset
+amaz_soil <- amaz %>%
+  left_join(soil_wc_corrected, by = "timestamp") %>%
+  # Gap-fill missing soil data with linear interpolation
+  arrange(timestamp) %>%
+  mutate(
+    soil_rwc = zoo::na.approx(soil_rwc, na.rm = FALSE, rule = 2)
+  )
+
+# Calculate daily summaries for plotting
+daily_soil_stem <- amaz_soil %>%
+  group_by(date, ID, species, plant_type) %>%
+  summarise(
+    daily_max_stem_rwc = max(rwc, na.rm = TRUE),
+    daily_min_stem_rwc = min(rwc, na.rm = TRUE),
+    daily_mean_stem_rwc = mean(rwc, na.rm = TRUE),
+    daily_max_soil_rwc = max(soil_rwc, na.rm = TRUE),
+    daily_min_soil_rwc = min(soil_rwc, na.rm = TRUE),
+    daily_mean_soil_rwc = mean(soil_rwc, na.rm = TRUE),
+    daily_soil100_vwc = mean(gf_vwc_100cm_m3_m3, na.rm = TRUE),
+    n_obs = n(),
+    .groups = 'drop'
+  ) %>%
+  filter(n_obs >= 12) %>%  # Ensure sufficient daily observations
+  # Add species labels for plotting
+  mutate(
+    species_label = case_when(
+      ID == "Control_216" ~ "V. americana",
+      ID == "Control_249" ~ "P. tenuifolium", 
+      ID == "Control_256" ~ "P. decorticans",
+      ID == "Control_315" ~ "P. decorticans",
+      ID == "Control_211" ~ "L. octandra",
+      ID == "palm_1" ~ "A. vulgare",
+      ID == "palm_2" ~ "O. distichus",
+      TRUE ~ species
+    )
+  )
+
+# Create soil vs stem relationship plot
+p_soil_stem_relationship <- daily_soil_stem %>%
+  ggplot(aes(x = daily_soil100_vwc, y = daily_max_stem_rwc)) +
+  geom_point(size = 2, alpha = 0.7) +
+  geom_smooth(method = "loess", se = FALSE, 
+              linewidth = 1, alpha = 0.8) +
+  
+  # Add 1:1 line for reference
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", 
+              color = "grey50", alpha = 0.7) +
+  
+  # Color and shape scales
+  scale_color_manual(
+    values = c("V. americana" = "#404688FF", "P. tenuifolium" = "#440154FF", 
+               "P. decorticans" = "#7057a2ff", "L. octandra" = "#265f7aff",
+               "A. vulgare" = "#7AD151FF", "O. distichus" = "#22A884FF"),
+    name = "Species"
+  ) +
+  scale_shape_manual(values = c("Palm" = 16, "Dicot" = 17), name = "Plant Type") +
+  
+  # Axis and plot formatting
+  labs(x = "Daily Max Soil RWC (100cm depth)",
+       y = "Daily Max Stem RWC",
+       title = "Soil vs Stem Water Content Relationship",
+       subtitle = "Coupling between deep soil moisture and stem hydration status",
+       caption = "Dashed line: 1:1 relationship | Jump-corrected soil data with linear interpolation") +
+  
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(size = 14, face = "bold"),
+    plot.subtitle = element_text(size = 11, color = "grey40"),
+    plot.caption = element_text(size = 9, color = "grey50")
+  )
+
+# Display plot
+windows(); print(p_soil_stem_relationship)
+
+# Print summary statistics
+cat("\n=== SOIL-STEM WATER CONTENT RELATIONSHIP SUMMARY ===\n")
+correlation_summary <- daily_soil_stem %>%
+  group_by(ID, species_label, plant_type) %>%
+  summarise(
+    n_days = n(),
+    correlation = cor(daily_max_soil_rwc, daily_max_stem_rwc, use = "complete.obs"),
+    mean_soil_rwc = mean(daily_max_soil_rwc, na.rm = TRUE),
+    mean_stem_rwc = mean(daily_max_stem_rwc, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  arrange(plant_type, species_label)
+
+print(correlation_summary)
+
+# Summary by plant type
+plant_type_summary <- correlation_summary %>%
+  group_by(plant_type) %>%
+  summarise(
+    n_individuals = n(),
+    mean_correlation = mean(correlation, na.rm = TRUE),
+    sd_correlation = sd(correlation, na.rm = TRUE),
+    .groups = 'drop'
+  )
+
+cat("\n=== CORRELATION SUMMARY BY PLANT TYPE ===\n")
+print(plant_type_summary)
+
+cat("\n=== SOIL JUMP CORRECTION SUMMARY ===\n")
+cat("Applied jump correction of +", round(correction_100, 4), "m³/m³ from", 
+    format(jump_time_100, "%Y-%m-%d %H:%M"), "onwards\n")
+cat("This ensures clean soil data for accurate soil-stem water content relationships\n")
+
+# Save plot
+#ggsave("Figures/soil_stem_rwc_relationship.png", plot = p_soil_stem_relationship, 
+      #  width = 12, height = 8, dpi = 300, bg = "white")
+```
+
+
+```{r gam_analysis, include = FALSE, warning=FALSE, message=FALSE}
+# GAM Analysis for Non-linear Soil-Stem Water Content Relationships
+# This approach captures the true shape of relationships without forcing breakpoints
+
+cat("=== GAM ANALYSIS FOR SOIL-STEM RELATIONSHIPS ===\n")
+
+# Prepare data for GAM analysis - same as before but add more variables
+gam_data <- daily_soil_stem %>%
+  filter(!is.na(daily_soil100_vwc) & !is.na(daily_max_stem_rwc)) %>%
+  filter(date < as.Date("2023-12-01")) %>%
+  mutate(
+    # Create plant type as factor for GAM
+    plant_type_factor = factor(plant_type, levels = c("Palm", "Dicot")),
+    # Add interaction term
+    soil_rwc_centered = daily_soil100_vwc - mean(daily_soil100_vwc, na.rm = TRUE)
+  )
+
+cat("GAM data prepared: n =", nrow(gam_data), "observations\n")
+cat("Soil RWC range:", round(range(gam_data$daily_soil100_vwc), 3), "\n")
+
+# 1. Separate GAMs for each plant type to see individual shapes
+cat("\n=== FITTING SEPARATE GAMs BY PLANT TYPE ===\n")
+
+# Palm GAM
+palm_data <- gam_data %>% filter(plant_type == "Palm")
+gam_palm <- gam(daily_max_stem_rwc ~ s(daily_soil100_vwc, k = 6), 
+                data = palm_data, method = "REML")
+
+# Dicot GAM  
+dicot_data <- gam_data %>% filter(plant_type == "Dicot")
+gam_dicot <- gam(daily_max_stem_rwc ~ s(daily_soil100_vwc,k = 6), 
+                 data = dicot_data, method = "REML")
+  
+# Print model summaries
+cat("\nPalm GAM Summary:\n")
+print(summary(gam_palm))
+cat("\nDicot GAM Summary:\n")
+print(summary(gam_dicot))
+
+# 2. Combined GAM with different smooths for each plant type
+cat("\n=== FITTING COMBINED GAM WITH PLANT TYPE INTERACTION ===\n")
+
+# This allows different smooth functions for each plant type
+gam_combined <- gam(daily_max_stem_rwc ~ s(daily_soil100_vwc, by = plant_type_factor,k = 6) + 
+                                         plant_type_factor,
+                    data = gam_data, method = "REML")
+
+cat("\nCombined GAM Summary:\n")
+print(summary(gam_combined))
+
+# 3. Test for significant difference between plant types
+cat("\n=== TESTING FOR SIGNIFICANT DIFFERENCES BETWEEN PLANT TYPES ===\n")
+
+# Compare models - UPDATED to usek = 6 for consistency
+gam_null <- gam(daily_max_stem_rwc ~ s(daily_soil100_vwc,k = 6), 
+                data = gam_data, method = "REML")
+
+# ANOVA comparison
+anova_result <- anova(gam_null, gam_combined, test = "F")
+print(anova_result)
+
+
+## ADD MIXED MODEL Temporal autocorrelation
+# Example: Fit a GAMM for all plants, with random intercept for ID and AR(1) autocorrelation
+gamm_model <- gamm(
+  daily_max_stem_rwc ~ s(daily_soil100_vwc, k = 6) + plant_type_factor,
+  random = list(ID = ~1),
+  correlation = corAR1(form = ~ date | ID),
+  data = gam_data
+)
+
+gamm_model2 <- gamm(
+  daily_max_stem_rwc ~ s(daily_soil100_vwc, by = plant_type_factor, k = 6) + plant_type_factor,
+  random = list(ID = ~1),
+  correlation = corAR1(form = ~ date | ID),
+  data = gam_data
+)
+# Summaries
+summary(gamm_model2$gam)  # GAM part
+summary(gamm_model2$lme)  # Mixed model part (random effects, autocorrelation)
+
+
+# use the original model data frame
+newdata <- gamm_model2$gam$model
+
+# add fitted values
+newdata$pred <- predict(gamm_model2$gam, newdata = newdata)
+
+# compute R2 per group
+r2_by_type <- do.call(rbind, lapply(split(newdata, newdata$plant_type_factor), function(sub) {
+  ss_res <- sum((sub$daily_max_stem_rwc - sub$pred)^2)
+  ss_tot <- sum((sub$daily_max_stem_rwc - mean(sub$daily_max_stem_rwc))^2)
+  data.frame(
+    plant_type_factor = unique(sub$plant_type_factor),
+    R2 = 1 - ss_res / ss_tot
+  )
+}))
+
+print(r2_by_type)
+
+
+
+
+# 4. Create prediction data for smooth plotting using GAMM
+prediction_data <- expand_grid(
+  daily_soil100_vwc = seq(min(gam_data$daily_soil100_vwc), 
+                          max(gam_data$daily_soil100_vwc), 
+                          length.out = 400),
+  plant_type_factor = factor(c("Palm", "Dicot"), levels = c("Palm", "Dicot"))
+) %>%
+  mutate(plant_type = as.character(plant_type_factor))
+
+# Get predictions with confidence intervals from GAMM
+predictions <- predict(gamm_model2$gam, newdata = prediction_data, se.fit = TRUE)
+
+prediction_data <- prediction_data %>%
+  mutate(
+    fitted = predictions$fit,
+    se = predictions$se.fit,
+    lower = fitted - 1.96 * se,
+    upper = fitted + 1.96 * se
+  )
+
+# Overall pooled prediction (all IDs together) from the null GAMM (no plant type interaction)
+gamm_null <- gamm(
+  daily_max_stem_rwc ~ s(daily_soil100_vwc, k = 6),
+  random = list(ID = ~1),
+  correlation = corAR1(form = ~ date | ID),
+  data = gam_data
+)
+
+overall_predictions <- predict(gamm_null$gam, newdata = data.frame(
+  daily_soil100_vwc = seq(min(gam_data$daily_soil100_vwc),
+                          max(gam_data$daily_soil100_vwc),
+                          length.out = 400)
+), se.fit = TRUE)
+
+overall_prediction_data <- data.frame(
+  daily_soil100_vwc = seq(min(gam_data$daily_soil100_vwc),
+                          max(gam_data$daily_soil100_vwc),
+                          length.out = 400)
+) %>%
+  mutate(
+    fitted = overall_predictions$fit,
+    se = overall_predictions$se.fit,
+    lower = fitted - 1.96 * se,
+    upper = fitted + 1.96 * se
+  )
+
+# Identify pooled threshold using derivative confidence intervals
+# Threshold = first soil WC where decline is significantly negative (upper CI < 0)
+# for a sustained run of points.
+overall_derivatives <- diff(overall_prediction_data$fitted) / diff(overall_prediction_data$daily_soil100_vwc)
+overall_derivative_x <- (overall_prediction_data$daily_soil100_vwc[-1] +
+                         overall_prediction_data$daily_soil100_vwc[-nrow(overall_prediction_data)]) / 2
+
+overall_deriv_ci <- gratia::derivatives(
+  gamm_null$gam,
+  term = "s(daily_soil100_vwc)",
+  newdata = data.frame(daily_soil100_vwc = overall_prediction_data$daily_soil100_vwc),
+  interval = "confidence"
+)
+
+x_col <- intersect(c("daily_soil100_vwc", ".data", "data"), names(overall_deriv_ci))[1]
+overall_deriv_ci <- overall_deriv_ci %>%
+  mutate(soil_wc = .data[[x_col]])
+
+is_significant_decline <- overall_deriv_ci$.upper_ci < 0
+
+# Require decline to be both significant and strong (steep tail of negative slopes)
+strong_decline_cutoff <- quantile(
+  overall_deriv_ci$.derivative[is_significant_decline],
+  probs = 0.25,
+  na.rm = TRUE
+)
+is_strong_significant_decline <- is_significant_decline &
+  (overall_deriv_ci$.derivative <= strong_decline_cutoff)
+
+decline_runs <- rle(is_strong_significant_decline)
+run_ends <- cumsum(decline_runs$lengths)
+run_starts <- run_ends - decline_runs$lengths + 1
+min_run_length <- 5
+candidate_runs <- which(decline_runs$values & decline_runs$lengths >= min_run_length)
+
+if (length(candidate_runs) > 0) {
+  threshold_idx <- run_starts[candidate_runs[1]]
+  threshold_soil_wc <- overall_deriv_ci$soil_wc[threshold_idx]
+  cat("Overall rapid-decline threshold (CI + strong-slope, sustained):", round(threshold_soil_wc, 3), "\n")
+  cat("Strong decline cutoff (25th percentile derivative):", round(strong_decline_cutoff, 4), "\n")
+} else {
+  threshold_soil_wc <- overall_derivative_x[which.min(overall_derivatives)]
+  cat("Overall rapid-decline threshold (fallback steepest slope):", round(threshold_soil_wc, 3), "\n")
+}
+
+# 5. Calculate derivatives to find "breakpoints" or rapid change zones
+cat("\n=== CALCULATING DERIVATIVES TO IDENTIFY RAPID CHANGE ZONES ===\n")
+
+# Get derivatives for each plant type
+palm_deriv_data <- prediction_data %>% filter(plant_type == "Palm")
+dicot_deriv_data <- prediction_data %>% filter(plant_type == "Dicot")
+
+# Calculate first derivatives (rate of change)
+palm_derivatives <- diff(palm_deriv_data$fitted) / diff(palm_deriv_data$daily_soil100_vwc)
+dicot_derivatives <- diff(dicot_deriv_data$fitted) / diff(dicot_deriv_data$daily_soil100_vwc)
+
+# Find zones of rapid change (steepest slopes)
+palm_rapid_zones <- which(abs(palm_derivatives) > quantile(abs(palm_derivatives), 0.8))
+dicot_rapid_zones <- which(abs(dicot_derivatives) > quantile(abs(dicot_derivatives), 0.8))
+
+cat("Palm rapid change zones (soil RWC):", 
+    round(palm_deriv_data$daily_soil100_vwc[palm_rapid_zones], 3), "\n")
+cat("Dicot rapid change zones (soil RWC):", 
+    round(dicot_deriv_data$daily_soil100_vwc[dicot_rapid_zones], 3), "\n")
+
+
+
+# 6. Create the main GAM visualization plot (Figure 3A)
+p_gam_comparison <- ggplot(data = gam_data, 
+             aes(x = daily_soil100_vwc, y = daily_max_stem_rwc, 
+                 color = ID, shape = plant_type)) +
+  # Raw data points with shapes
+  geom_point(size = 2, alpha = 0.6) +
+  
+  # GAM smooth lines with confidence intervals
+geom_ribbon(
+data = prediction_data,
+aes(x = daily_soil100_vwc, ymin = lower, ymax = upper, fill = plant_type),
+alpha = 0.2,
+inherit.aes = FALSE
+) +
+geom_ribbon(
+data = overall_prediction_data,
+aes(x = daily_soil100_vwc, ymin = lower, ymax = upper),
+fill = "black", alpha = 0.08,
+inherit.aes = FALSE
+) +
+geom_line(
+data = overall_prediction_data,
+aes(x = daily_soil100_vwc, y = fitted),
+color = "black", linewidth = 1.5, alpha = 0.98,
+inherit.aes = FALSE
+) +
+  # Thinner GAM lines with updated colors
+geom_line(
+data = prediction_data %>% filter(plant_type == "Palm"),
+aes(x = daily_soil100_vwc, y = fitted),
+color = "#66a14aff", linewidth = 0.9, alpha = 0.9,
+inherit.aes = FALSE
+) +
+geom_line(
+data = prediction_data %>% filter(plant_type == "Dicot"),
+aes(x = daily_soil100_vwc, y = fitted),
+color = "#632472ff", linewidth = 0.9, alpha = 0.9,
+inherit.aes = FALSE
+) +
+geom_vline(xintercept = threshold_soil_wc - 0.002, color = "red3", linetype = "dashed", linewidth = 0.5, alpha = 0.9) +
+
+  # Add 1:1 reference line
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", 
+              color = "grey50", alpha = 0.7) +
+  
+  # Color scales - Individual IDs with plant type grouping
+  scale_color_manual(
+    values = c(
+      # Palms first
+      "palm_1" = "#7AD151FF",         # A. vulgare
+      "palm_2" = "#22A884FF",         # O. distichus
+      # Dicots second
+      "Control_216" = "#404688FF",    # V. americana
+      "Control_249" = "#440154FF",    # P. tenuifolium
+      "Control_256" = "#7057a2ff",    # P. decorticans #1
+      "Control_315" = "#4462acff",    # P. decorticans #2
+      "Control_211" = "#265f7aff"     # L. octandra
+    ),
+    labels = c(
+      # Palms first (with species names in italics)
+      "palm_1" = expression(italic("A. vulgare")),
+      "palm_2" = expression(italic("O. distichus")),
+      # Dicots second (with individual IDs for P. decorticans)
+      "Control_216" = expression(italic("V. americana")),
+      "Control_249" = expression(italic("P. tenuifolium")),
+      "Control_256" = expression(italic("P. decorticans")),
+      "Control_315" = expression(italic("P. decorticans")),
+      "Control_211" = expression(italic("L. octandra"))
+    ),
+    breaks = c("palm_1", "palm_2", "Control_216", "Control_249", 
+               "Control_256", "Control_315", "Control_211"),
+    name = "Individual"
+  ) +
+  
+  scale_fill_manual(
+    values = c("Palm" = "#66a14aff", "Dicot" = "#632472ff"),
+    name = "Plant Type",
+    guide = "none"
+  ) +
+  
+  # Add shape scale for plant types
+  scale_shape_manual(
+    values = c("Palm" = 16, "Dicot" = 17), 
+    name = "Plant Type",
+    guide = "none" )+ 
+  scale_x_continuous(
+    labels = scales::number_format(accuracy = 0.001),
+    sec.axis = sec_axis(
+      ~ . / 0.292612,
+      name = "Soil Relative Water Content (1 m depth)",
+      labels = scales::number_format(accuracy = 0.01)
+    )
+  ) +
+    theme_minimal(base_size = 10) +# Remove from legend since we're adding custom annotation
+    labs(x = "Soil Volumetric Water Content m³/m³ (1 m depth)",
+       y = "Stem RWC",
+       title = "A. Soil Water Content to Stem Water Content Relationship") +
+  theme(
+      legend.position = c(0.95, 0.025),
+      legend.justification = c(1, 0),
+      legend.background = element_rect(fill = scales::alpha("white", 0.78), color = "grey80"),
+      legend.margin = margin(4, 4, 4, 4),
+      legend.key.height = unit(0.35, "cm"),
+      legend.key.width = unit(0.45, "cm"),
+      legend.text = element_text(size = 8),
+      legend.title = element_text(size = 9, face = "bold"),
+    plot.title = element_text(size = 11, face = "bold"),
+    plot.subtitle = element_text(size = 11, color = "grey40"),
+    axis.text.x = element_text(size = 8),
+    axis.text.x.top = element_text(size = 8, color = "grey25"),
+    axis.title.x.top = element_text(size = 10, margin = margin(b = 6)),
+    axis.title.x = element_text(margin = margin(t = 8)),
+    panel.grid.major = element_line(color = "grey90", linewidth = 0.3),
+    panel.grid.minor = element_blank()
+  ) 
+
+windows(); print(p_gam_comparison) 
+  # Add custom legend for GAM smooth lines in BOTTOM RIGHT corner with shapes
+  # # Triangle for Dicots
+  # annotate("point", x = 1.0, y = 0.72, 
+  #          color = "#632472ff", size = 3, shape = 17, alpha = 0.8) +
+  # annotate("text", x = 0.995, y = 0.72, label = "Dicots", 
+  #          color = "#632472ff", size = 3.5, fontface = "bold", hjust = 1) +
+  # # Circle for Palms
+  # annotate("point", x = 1.0, y = 0.68, 
+  #          color = "#66a14aff", size = 3, shape = 16, alpha = 0.8) +
+  # annotate("text", x = 0.995, y = 0.68, label = "Palms", 
+  #          color = "#66a14aff", size = 3.5, fontface = "bold", hjust = 1) 
+  
+
+
+
+
+# 7. Create derivative plot to show rate of change (Figure 3B - smaller)
+derivative_data <- data.frame(
+  soil_rwc = c(palm_deriv_data$daily_soil100_vwc[-1], dicot_deriv_data$daily_soil100_vwc[-1]),
+  derivative = c(palm_derivatives, dicot_derivatives),
+  plant_type = c(rep("Palm", length(palm_derivatives)), rep("Dicot", length(dicot_derivatives)))
+)
+
+range(palm_derivatives, na.rm = TRUE)
+range(dicot_derivatives, na.rm = TRUE)
+cat("Palm derivatives:", round(range(palm_derivatives, na.rm = TRUE), 2), "\n")
+cat("Dicot derivatives:", round(range(dicot_derivatives, na.rm = TRUE), 2), "\n")
+
+p_derivatives <- ggplot(derivative_data, aes(x = soil_rwc, y = derivative, color = plant_type)) +
+  geom_line(linewidth = 1.2, alpha = 0.8) +
+  geom_hline(yintercept = 0, linetype = "dashed", alpha = 0.5) +
+geom_vline(xintercept = threshold_soil_wc - 0.002, color = "red3", linetype = "dashed", linewidth = 0.5, alpha = 0.9) +
+
+  scale_x_continuous(
+    labels = scales::number_format(accuracy = 0.001),
+    sec.axis = sec_axis(
+      ~ . / 0.292612,
+      name = "Soil Relative Water Content (1 m depth)",
+      labels = scales::number_format(accuracy = 0.01)
+    )
+  ) +
+  
+  scale_color_manual(
+    values = c("Palm" = "#66a14aff", "Dicot" = "#632472ff"),
+    name = "Plant Type"
+  ) +
+  
+  labs(x = "Soil Volumetric Water Content m³/m³ (1 m depth)",
+       y = "Rate of Change\n(ΔStem RWC / ΔSoil VWC)",
+       title = "B. Rate of Change in Stem Water Content Response") +
+
+  theme_minimal(base_size = 10) +
+  theme(
+    legend.position = "none",
+    plot.title = element_text(size = 11, face = "bold"),
+    plot.subtitle = element_text(size = 9, color = "grey40"),
+    axis.text.x = element_text(size = 8, color = "grey25"),
+    axis.text.x.top = element_text(size = 8, color = "grey25"),
+    axis.title.x.top = element_text(size = 10, margin = margin(b = 6)),
+    axis.title.y = element_text(size = 9),
+    axis.title.x = element_text(size = 10),
+    panel.grid.major = element_line(color = "grey90", linewidth = 0.3),
+    panel.grid.minor = element_blank()
+  )
+
+# 8. Create combined Figure 3 with main plot large and derivative plot smaller
+figure3_combined <- p_gam_comparison / p_derivatives + 
+  plot_layout(heights = c(3, 1)) +  # Main plot 3x larger than derivative plot
+  plot_annotation(
+    caption = "Ribbons: 95% confidence intervals | Thick lines: GAM predictions | Dashed line: 1:1 relationship\nDerivatives show rate of change in stem water content response to soil moisture",
+    theme = theme(
+      plot.caption = element_text(size = 9, color = "grey50", hjust = 0),
+      plot.margin = margin(t = 5, r = 5, b = 15, l = 5)
+    )
+  )
+
+# Display combined figure
+windows(); print(figure3_combined)
+
+# 9. Statistical comparison of curves
+cat("\n=== STATISTICAL COMPARISON OF GAM CURVES ===\n")
+
+# Compare effective degrees of freedom
+cat("Palm EDF:", round(sum(gam_palm$edf), 2), "\n")
+cat("Dicot EDF:", round(sum(gam_dicot$edf), 2), "\n")
+
+# R-squared comparison
+cat("Palm R-squared:", round(summary(gam_palm)$r.sq, 3), "\n")
+cat("Dicot R-squared:", round(summary(gam_dicot)$r.sq, 3), "\n")
+
+# Deviance explained
+cat("Palm Deviance explained:", round(summary(gam_palm)$dev.expl * 100, 1), "%\n")
+cat("Dicot Deviance explained:", round(summary(gam_dicot)$dev.expl * 100, 1), "%\n")
+
+# 10. Identify critical zones for each plant type
+cat("\n=== CRITICAL ZONES ANALYSIS ===\n")
+
+# # Find where stem RWC drops below certain thresholds
+# critical_analysis <- prediction_data %>%
+#   group_by(plant_type) %>%
+#   mutate(
+#     stem_drop_90 = fitted < 0.9,
+#     stem_drop_80 = fitted < 0.8,
+#     stem_drop_70 = fitted < 0.7
+#   ) %>%
+#   summarise(
+#     soil_rwc_for_90_stem = min(daily_soil100_vwc[stem_drop_90], na.rm = TRUE),
+#     soil_rwc_for_80_stem = min(daily_soil100_vwc[stem_drop_80], na.rm = TRUE),
+#     soil_rwc_for_70_stem = min(daily_soil100_vwc[stem_drop_70], na.rm = TRUE),
+#     .groups = 'drop'
+#   )
+
+# print(critical_analysis)
+
+# 11. Model comparison summary for manuscript
+cat("\n=== MODEL COMPARISON SUMMARY FOR MANUSCRIPT ===\n")
+cat("F-test for plant type difference: F =", round(anova_result$F[2], 2), 
+    ", p =", format.pval(anova_result$`Pr(>F)`[2], digits = 3), "\n")
+
+if(anova_result$`Pr(>F)`[2] < 0.05) {
+  cat("SIGNIFICANT DIFFERENCE between plant types in soil-stem relationships\n")
+} else {
+  cat("No significant difference between plant types\n")
+}
+
+# Save individual plots
+# ggsave("Figures/gam_soil_stem_comparison.png", plot = p_gam_comparison, 
+#        width = 12, height = 8, dpi = 300, bg = "white")
+
+# ggsave("Figures/gam_derivatives_comparison.png", plot = p_derivatives, 
+#        width = 10, height = 4, dpi = 300, bg = "white")
+
+# # Save combined Figure 3
+#ggsave("Figures/revision_plots/Figure3_combined_gam_analysis.png", plot = figure3_combined, 
+      #  width = 7, height = 6, dpi = 300, bg = "white")
+
+cat("\n=== GAM ANALYSIS COMPLETE ===\n")
+cat("This approach reveals the true non-linear relationships without forcing breakpoints\n")
+cat("Key advantages:\n")
+cat("1. Captures natural curve shapes\n") 
+cat("2. Provides statistical test for plant type differences\n")
+cat("3. Shows rate of change (derivatives) to identify critical zones\n")
+cat("4. More robust than segmented regression for complex relationships\n")
+```
